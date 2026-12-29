@@ -1,0 +1,630 @@
+/// Pure UTF-8 text buffer with selection, undo/redo, navigation, stats, and search.
+namespace blood_notepad
+
+const MAX_UNDO: u64 = 128
+
+/// Unit for horizontal caret motion.
+@derive(Copy, std.Eq)
+pub enum MoveUnit {
+    Char,
+    Word,
+}
+
+/// Target boundary for Home/End navigation.
+@derive(Copy, std.Eq)
+pub enum MoveEdge {
+    Line,
+    Doc,
+}
+
+/// Whether caret motion clears or extends the selection.
+@derive(Copy, std.Eq)
+pub enum SelectMode {
+    Move,
+    Extend,
+}
+
+/// Byte range of a single line excluding its trailing `\n`.
+@derive(Copy, std.Eq, std.Show)
+pub struct LineSpan {
+    start: u64,
+    end: u64,
+}
+
+/// Byte range of a selection or search match.
+@derive(Copy, std.Eq, std.Show)
+pub struct TextSpan {
+    start: u64,
+    end: u64,
+}
+
+/// Snapshot stored on the undo/redo stacks.
+struct UndoEntry {
+    text: str,
+    anchor: u64,
+    caret: u64,
+}
+
+/// Editable document buffer with directional selection and bounded undo/redo history.
+pub struct NoteBuffer {
+    text: str = "",
+    anchor: u64 = 0,
+    caret: u64 = 0,
+    desired_col: Option<u64> = .None,
+    dirty: bool = false,
+    undo_stack: Vec<UndoEntry> = [],
+    redo_stack: Vec<UndoEntry> = [],
+}
+
+// --- Construction and state -------------------------------------------------
+
+/// Creates an empty buffer.
+pub fn NoteBuffer.empty() -> NoteBuffer {
+    NoteBuffer {}
+}
+
+/// Creates a buffer loaded with `content` (CRLF/CR normalized to LF) and caret at start.
+pub fn NoteBuffer.from_text(content: str) -> NoteBuffer {
+    NoteBuffer {
+        text: normalize_newlines(content),
+        anchor: 0,
+        caret: 0,
+        desired_col: .None,
+        dirty: false,
+        undo_stack: [],
+        redo_stack: [],
+    }
+}
+
+/// Replaces the buffer with `content`, clears history, and marks it clean.
+pub fn NoteBuffer.load(mut b: NoteBuffer, content: str) {
+    b.text = normalize_newlines(content)
+    b.anchor = 0
+    b.caret = 0
+    b.desired_col = .None
+    b.dirty = false
+    b.undo_stack.clear()
+    b.redo_stack.clear()
+}
+
+/// Resets the buffer to an empty clean document.
+pub fn NoteBuffer.clear(mut b: NoteBuffer) {
+    b.text = ""
+    b.anchor = 0
+    b.caret = 0
+    b.desired_col = .None
+    b.dirty = false
+    b.undo_stack.clear()
+    b.redo_stack.clear()
+}
+
+/// Returns the ordered selection span `(start, end)` in byte offsets.
+pub fn NoteBuffer.selection(b: NoteBuffer) -> TextSpan {
+    if b.anchor <= b.caret {
+        TextSpan { start: b.anchor, end: b.caret }
+    } else {
+        TextSpan { start: b.caret, end: b.anchor }
+    }
+}
+
+/// Returns whether the buffer currently has a non-empty selection.
+pub fn NoteBuffer.has_selection(b: NoteBuffer) -> bool {
+    b.anchor != b.caret
+}
+
+/// Returns a cloned copy of the currently selected text.
+pub fn NoteBuffer.selected_text(b: NoteBuffer) -> str {
+    let sel = b.selection()
+    b.text[sel.start..sel.end].clone()
+}
+
+// --- UTF-8 and line helpers -------------------------------------------------
+
+/// Converts `\r\n` and bare `\r` to `\n`.
+pub fn normalize_newlines(src: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '\r' {
+            out.push("\n")
+            if i + 1 < n && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            let start = i
+            i += 1
+            while i < n && !src.is_char_boundary(i) {
+                i += 1
+            }
+            out.push(src[start..i])
+        }
+    }
+    out
+}
+
+/// Clamps `offset` to `[0, s.len()]` on a UTF-8 char boundary.
+pub fn clamp_boundary(s: str, offset: u64) -> u64 {
+    let n = s.len()
+    let clamped = if offset > n { n } else { offset }
+    s.floor_char_boundary(clamped)
+}
+
+/// Steps one UTF-8 scalar backward from `offset`.
+pub fn prev_char(s: str, offset: u64) -> u64 {
+    let i = clamp_boundary(s, offset)
+    if i == 0 {
+        return 0
+    }
+    let j = i - 1
+    while j > 0 && !s.is_char_boundary(j) {
+        j -= 1
+    }
+    j
+}
+
+/// Steps one UTF-8 scalar forward from `offset`.
+pub fn next_char(s: str, offset: u64) -> u64 {
+    let n = s.len()
+    let i = clamp_boundary(s, offset)
+    if i >= n {
+        return n
+    }
+    let j = i + 1
+    while j < n && !s.is_char_boundary(j) {
+        j += 1
+    }
+    j
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b >= 128u8
+}
+
+/// Steps to the start of the previous word.
+pub fn prev_word(s: str, offset: u64) -> u64 {
+    let i = clamp_boundary(s, offset)
+    while i > 0 {
+        let p = prev_char(s, i)
+        if !is_word_byte(s.byte(p)) {
+            i = p
+        } else {
+            break
+        }
+    }
+    while i > 0 {
+        let p = prev_char(s, i)
+        if is_word_byte(s.byte(p)) {
+            i = p
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Steps to the end of the next word.
+pub fn next_word(s: str, offset: u64) -> u64 {
+    let n = s.len()
+    let i = clamp_boundary(s, offset)
+    while i < n && !is_word_byte(s.byte(i)) {
+        i = next_char(s, i)
+    }
+    while i < n && is_word_byte(s.byte(i)) {
+        i = next_char(s, i)
+    }
+    i
+}
+
+/// Returns the byte offset of the start of the line containing `offset`.
+pub fn line_start(s: str, offset: u64) -> u64 {
+    let i = clamp_boundary(s, offset)
+    while i > 0 && s.byte(i - 1) != '\n' {
+        i -= 1
+    }
+    i
+}
+
+/// Returns the byte offset of the end of the line containing `offset` (before `\n`).
+pub fn line_end(s: str, offset: u64) -> u64 {
+    let n = s.len()
+    let i = clamp_boundary(s, offset)
+    while i < n && s.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+/// Splits `s` into line byte spans excluding `\n`. Always returns at least one span.
+pub fn line_spans(s: str) -> Vec<LineSpan> {
+    let spans: Vec<LineSpan> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '\n' {
+            spans.push(LineSpan { start, end: i })
+            start = i + 1
+        }
+        i += 1
+    }
+    spans.push(LineSpan { start, end: n })
+    spans
+}
+
+/// Counts UTF-8 scalars in `s[start..end]`.
+pub fn count_chars_range(s: str, start: u64, end: u64) -> u64 {
+    let lo = clamp_boundary(s, start)
+    let hi = clamp_boundary(s, end)
+    let count: u64 = 0
+    let i = lo
+    while i < hi {
+        i = next_char(s, i)
+        count += 1
+    }
+    count
+}
+
+/// Returns 0-based `(line_idx, col_chars)` for byte `offset`.
+pub fn line_col_zero_based(s: str, offset: u64) -> (u64, u64) {
+    let target = clamp_boundary(s, offset)
+    let line: u64 = 0
+    let lstart: u64 = 0
+    let i: u64 = 0
+    while i < target {
+        if s.byte(i) == '\n' {
+            line += 1
+            lstart = i + 1
+        }
+        i += 1
+    }
+    (line, count_chars_range(s, lstart, target))
+}
+
+/// Returns 1-based `(line, col)` for status bar display.
+pub fn line_col_of(s: str, offset: u64) -> (u64, u64) {
+    let (line, col) = line_col_zero_based(s, offset)
+    (line + 1, col + 1)
+}
+
+/// Converts 0-based `(line_idx, col_chars)` back to a byte offset.
+pub fn offset_at_line_col(s: str, line_idx: u64, col_chars: u64) -> u64 {
+    let spans = line_spans(s)
+    if spans.is_empty() {
+        return 0
+    }
+    let idx = if line_idx >= spans.len() { spans.len() - 1 } else { line_idx }
+    let span = spans[idx]
+    let i = span.start
+    let col: u64 = 0
+    while i < span.end && col < col_chars {
+        i = next_char(s, i)
+        col += 1
+    }
+    i
+}
+
+// --- Undo/redo internals ----------------------------------------------------
+
+priv fn push_undo(mut b: NoteBuffer) {
+    if b.undo_stack.len() >= MAX_UNDO {
+        let trimmed: Vec<UndoEntry> = []
+        let start = b.undo_stack.len() - MAX_UNDO + 1
+        for i in start..b.undo_stack.len() {
+            let entry = b.undo_stack[i]
+            trimmed.push(UndoEntry {
+                text: entry.text.clone(),
+                anchor: entry.anchor,
+                caret: entry.caret,
+            })
+        }
+        b.undo_stack = move trimmed
+    }
+    b.undo_stack.push(UndoEntry {
+        text: b.text.clone(),
+        anchor: b.anchor,
+        caret: b.caret,
+    })
+    b.redo_stack.clear()
+}
+
+priv fn replace_range(mut b: NoteBuffer, start: u64, end: u64, replacement: str) {
+    let lo = clamp_boundary(b.text, start)
+    let hi = clamp_boundary(b.text, end)
+    let out: str = ""
+    if lo > 0 {
+        out.push(b.text[0..lo])
+    }
+    out.push(replacement)
+    if hi < b.text.len() {
+        out.push(b.text[hi..b.text.len()])
+    }
+    let next_caret = lo + replacement.len()
+    b.text = move out
+    b.anchor = next_caret
+    b.caret = next_caret
+    b.desired_col = .None
+    b.dirty = true
+}
+
+// --- Editing ----------------------------------------------------------------
+
+/// Replaces the current selection (or inserts at caret) with normalized `raw`.
+pub fn NoteBuffer.insert_text(mut b: NoteBuffer, raw: str) {
+    if raw.is_empty() {
+        return
+    }
+    let clean = normalize_newlines(raw)
+    push_undo(mut b)
+    let sel = b.selection()
+    replace_range(mut b, sel.start, sel.end, clean)
+}
+
+/// Deletes the selection, or one char/word before the caret.
+pub fn NoteBuffer.backspace(mut b: NoteBuffer, word: bool) {
+    let sel = b.selection()
+    if sel.start != sel.end {
+        push_undo(mut b)
+        replace_range(mut b, sel.start, sel.end, "")
+        return
+    }
+    if b.caret == 0 {
+        return
+    }
+    let from = if word { prev_word(b.text, b.caret) } else { prev_char(b.text, b.caret) }
+    push_undo(mut b)
+    replace_range(mut b, from, b.caret, "")
+}
+
+/// Deletes the selection, or one char/word after the caret.
+pub fn NoteBuffer.delete_forward(mut b: NoteBuffer, word: bool) {
+    let sel = b.selection()
+    if sel.start != sel.end {
+        push_undo(mut b)
+        replace_range(mut b, sel.start, sel.end, "")
+        return
+    }
+    if b.caret >= b.text.len() {
+        return
+    }
+    let to = if word { next_word(b.text, b.caret) } else { next_char(b.text, b.caret) }
+    push_undo(mut b)
+    replace_range(mut b, b.caret, to, "")
+}
+
+/// Removes and returns the selected text, or `.None` if nothing is selected.
+pub fn NoteBuffer.cut_selection(mut b: NoteBuffer) -> Option<str> {
+    if !b.has_selection() {
+        return .None
+    }
+    let text = b.selected_text()
+    let sel = b.selection()
+    push_undo(mut b)
+    replace_range(mut b, sel.start, sel.end, "")
+    .Some(move text)
+}
+
+/// Selects the entire document.
+pub fn NoteBuffer.select_all(mut b: NoteBuffer) {
+    b.anchor = 0
+    b.caret = b.text.len()
+    b.desired_col = .None
+}
+
+/// Selects the word (or punctuation run) around `offset`.
+pub fn NoteBuffer.select_word_at(mut b: NoteBuffer, offset: u64) {
+    let n = b.text.len()
+    if n == 0 {
+        return
+    }
+    let at = clamp_boundary(b.text, offset)
+    let probe = if at >= n { prev_char(b.text, n) } else { at }
+    let want_word = is_word_byte(b.text.byte(probe))
+    let lo = probe
+    while lo > 0 {
+        let p = prev_char(b.text, lo)
+        if is_word_byte(b.text.byte(p)) == want_word && b.text.byte(p) != '\n' {
+            lo = p
+        } else {
+            break
+        }
+    }
+    let hi = next_char(b.text, probe)
+    while hi < n {
+        if is_word_byte(b.text.byte(hi)) == want_word && b.text.byte(hi) != '\n' {
+            hi = next_char(b.text, hi)
+        } else {
+            break
+        }
+    }
+    b.anchor = lo
+    b.caret = hi
+    b.desired_col = .None
+}
+
+/// Selects a specific byte range (clamped to UTF-8 boundaries).
+pub fn NoteBuffer.set_selection(mut b: NoteBuffer, anchor: u64, caret: u64) {
+    b.anchor = clamp_boundary(b.text, anchor)
+    b.caret = clamp_boundary(b.text, caret)
+    b.desired_col = .None
+}
+
+/// Moves the caret to `offset`, optionally extending the selection.
+pub fn NoteBuffer.set_cursor(mut b: NoteBuffer, offset: u64, extend: bool) {
+    let pos = clamp_boundary(b.text, offset)
+    if !extend {
+        b.anchor = pos
+    }
+    b.caret = pos
+    b.desired_col = .None
+}
+
+/// Undoes the last edit. Returns `true` if a snapshot was restored.
+pub fn NoteBuffer.undo(mut b: NoteBuffer) -> bool {
+    let prev = b.undo_stack.pop() catch {
+        NotFound { .. } => return false,
+    }
+    b.redo_stack.push(UndoEntry {
+        text: b.text.clone(),
+        anchor: b.anchor,
+        caret: b.caret,
+    })
+    b.text = move prev.text
+    b.anchor = clamp_boundary(b.text, prev.anchor)
+    b.caret = clamp_boundary(b.text, prev.caret)
+    b.desired_col = .None
+    b.dirty = true
+    true
+}
+
+/// Redoes the last undone edit. Returns `true` if a snapshot was restored.
+pub fn NoteBuffer.redo(mut b: NoteBuffer) -> bool {
+    let next = b.redo_stack.pop() catch {
+        NotFound { .. } => return false,
+    }
+    b.undo_stack.push(UndoEntry {
+        text: b.text.clone(),
+        anchor: b.anchor,
+        caret: b.caret,
+    })
+    b.text = move next.text
+    b.anchor = clamp_boundary(b.text, next.anchor)
+    b.caret = clamp_boundary(b.text, next.caret)
+    b.desired_col = .None
+    b.dirty = true
+    true
+}
+
+// --- Navigation -------------------------------------------------------------
+
+/// Moves caret left by one char or word.
+pub fn NoteBuffer.move_left(mut b: NoteBuffer, unit: MoveUnit, mode: SelectMode) {
+    let extend = mode is .Extend
+    let word = unit is .Word
+    if !extend && !word && b.has_selection() {
+        let sel = b.selection()
+        b.anchor = sel.start
+        b.caret = sel.start
+        b.desired_col = .None
+        return
+    }
+    let next = if word { prev_word(b.text, b.caret) } else { prev_char(b.text, b.caret) }
+    b.set_cursor(next, extend)
+}
+
+/// Moves caret right by one char or word.
+pub fn NoteBuffer.move_right(mut b: NoteBuffer, unit: MoveUnit, mode: SelectMode) {
+    let extend = mode is .Extend
+    let word = unit is .Word
+    if !extend && !word && b.has_selection() {
+        let sel = b.selection()
+        b.anchor = sel.end
+        b.caret = sel.end
+        b.desired_col = .None
+        return
+    }
+    let next = if word { next_word(b.text, b.caret) } else { next_char(b.text, b.caret) }
+    b.set_cursor(next, extend)
+}
+
+/// Moves caret up/down by `delta_lines` while preserving desired column.
+pub fn NoteBuffer.move_vertical(mut b: NoteBuffer, delta_lines: i64, extend: bool) {
+    let (cur_line, cur_col) = line_col_zero_based(b.text, b.caret)
+    let want_col = b.desired_col ?? cur_col
+    let spans = line_spans(b.text)
+    let last_line = if spans.is_empty() { 0i64 } else { (spans.len() - 1).to_i64() }
+    let target_i = cur_line.to_i64() + delta_lines
+    let clamped_line = if target_i < 0i64 {
+        0u64
+    } else if target_i > last_line {
+        last_line.to_u64()
+    } else {
+        target_i.to_u64()
+    }
+    let pos = offset_at_line_col(b.text, clamped_line, want_col)
+    if !extend {
+        b.anchor = pos
+    }
+    b.caret = pos
+    b.desired_col = .Some(want_col)
+}
+
+/// Moves caret to the start of the line or the start of the document.
+pub fn NoteBuffer.move_home(mut b: NoteBuffer, edge: MoveEdge, mode: SelectMode) {
+    let pos = if edge is .Doc { 0 } else { line_start(b.text, b.caret) }
+    b.set_cursor(pos, mode is .Extend)
+}
+
+/// Moves caret to the end of the line or the end of the document.
+pub fn NoteBuffer.move_end(mut b: NoteBuffer, edge: MoveEdge, mode: SelectMode) {
+    let pos = if edge is .Doc { b.text.len() } else { line_end(b.text, b.caret) }
+    b.set_cursor(pos, mode is .Extend)
+}
+
+// --- Statistics and search --------------------------------------------------
+
+/// Counts whitespace-delimited words in the buffer.
+pub fn NoteBuffer.word_count(b: NoteBuffer) -> u64 {
+    let n = b.text.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    let in_word = false
+    while i < n {
+        let ch = b.text.byte(i)
+        let is_ws = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+        if is_ws {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Counts UTF-8 scalars in the buffer.
+pub fn NoteBuffer.char_count(b: NoteBuffer) -> u64 {
+    count_chars_range(b.text, 0, b.text.len())
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Finds all non-overlapping ASCII case-insensitive occurrences of `query` in `text`.
+pub fn find_matches(text: str, query: str) -> Vec<TextSpan> {
+    let hits: Vec<TextSpan> = []
+    let qlen = query.len()
+    let tlen = text.len()
+    if qlen == 0 || qlen > tlen {
+        return hits
+    }
+    let last = tlen - qlen
+    let i: u64 = 0
+    while i <= last {
+        let matched = true
+        let j: u64 = 0
+        while j < qlen {
+            if ascii_lower_byte(text.byte(i + j)) != ascii_lower_byte(query.byte(j)) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched && text.is_char_boundary(i) && text.is_char_boundary(i + qlen) {
+            hits.push(TextSpan { start: i, end: i + qlen })
+            i += qlen
+        } else {
+            i += 1
+        }
+    }
+    hits
+}

@@ -1,0 +1,79 @@
+/// Unit tests for `NoteBuffer` editing, navigation, undo/redo, stats, and search.
+namespace blood_notepad
+
+test "insert, newline normalization, and selection replacement" {
+    let b = NoteBuffer.empty()
+    b.insert_text("hello\r\nworld\r!")
+    assert b.text == "hello\nworld\n!"
+    assert b.dirty
+    b.select_all()
+    assert b.selected_text() == "hello\nworld\n!"
+    b.insert_text("clean")
+    assert b.text == "clean"
+    assert !b.has_selection()
+}
+
+test "backspace, delete forward, and word deletion" {
+    let b = NoteBuffer.from_text("alpha beta gamma")
+    b.move_end(.Doc, .Move)
+    b.backspace(false)
+    assert b.text == "alpha beta gamm"
+    b.backspace(true)
+    assert b.text == "alpha beta "
+    b.move_home(.Doc, .Move)
+    b.delete_forward(true)
+    assert b.text == " beta "
+    b.delete_forward(false)
+    assert b.text == "beta "
+}
+
+test "line navigation preserves desired column" {
+    let b = NoteBuffer.from_text("abcdef\nhi\n123456")
+    b.set_cursor(5, false)
+    let (l1, c1) = line_col_of(b.text, b.caret)
+    assert l1 == 1 && c1 == 6
+
+    b.move_vertical(1, false)
+    let (l2, c2) = line_col_of(b.text, b.caret)
+    assert l2 == 2 && c2 == 3
+
+    b.move_vertical(1, false)
+    let (l3, c3) = line_col_of(b.text, b.caret)
+    assert l3 == 3 && c3 == 6
+
+    b.move_home(.Line, .Move)
+    assert b.caret == offset_at_line_col(b.text, 2, 0)
+    b.move_end(.Line, .Extend)
+    assert b.selected_text() == "123456"
+}
+
+test "undo and redo restore text and selection" {
+    let b = NoteBuffer.empty()
+    b.insert_text("one")
+    b.insert_text(" two")
+    assert b.text == "one two"
+    assert b.undo()
+    assert b.text == "one"
+    assert b.undo()
+    assert b.text == ""
+    assert !b.undo()
+    assert b.redo()
+    assert b.text == "one"
+    assert b.redo()
+    assert b.text == "one two"
+    assert !b.redo()
+}
+
+test "word count, char count, and case-insensitive search" {
+    let b = NoteBuffer.from_text("Blood makes Blood apps\nfast and SAFE")
+    assert b.word_count() == 7
+    assert b.char_count() == b.text.len()
+
+    let hits = find_matches(b.text, "blood")
+    assert hits.len() == 2
+    assert b.text[hits[0].start..hits[0].end] == "Blood"
+    assert b.text[hits[1].start..hits[1].end] == "Blood"
+
+    let empty_hits = find_matches(b.text, "")
+    assert empty_hits.len() == 0
+}

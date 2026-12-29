@@ -1,0 +1,1228 @@
+/// Native Windows Notepad built with Blood's GPU-accelerated `ui` toolkit.
+namespace blood_notepad
+
+// --- Colors and themes ------------------------------------------------------
+
+struct Palette {
+    canvas: ui.Color,
+    chrome: ui.Color,
+    surface: ui.Color,
+    border: ui.Color,
+    active_line: ui.Color,
+    accent: ui.Color,
+    selection: ui.Color,
+    match_bg: ui.Color,
+    match_active: ui.Color,
+    text: ui.Color,
+    muted: ui.Color,
+    gutter_text: ui.Color,
+    gutter_active: ui.Color,
+    hover: ui.Color,
+    scrim: ui.Color,
+    badge_warn: ui.Color,
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            canvas: ui.Color.from_rgb(0x14161Au32, 1.0),
+            chrome: ui.Color.from_rgb(0x1B1E24u32, 1.0),
+            surface: ui.Color.from_rgb(0x1F232Bu32, 1.0),
+            border: ui.Color.from_rgb(0x2A2F3Au32, 1.0),
+            active_line: ui.Color.from_rgb(0x1D2129u32, 1.0),
+            accent: ui.Color.from_rgb(0x4C9AFFu32, 1.0),
+            selection: ui.Color.from_rgb(0x4C9AFFu32, 0.28),
+            match_bg: ui.Color.from_rgb(0xF59E0Bu32, 0.26),
+            match_active: ui.Color.from_rgb(0xF59E0Bu32, 0.52),
+            text: ui.Color.from_rgb(0xE6EAF0u32, 1.0),
+            muted: ui.Color.from_rgb(0x8A93A2u32, 1.0),
+            gutter_text: ui.Color.from_rgb(0x5E6776u32, 1.0),
+            gutter_active: ui.Color.from_rgb(0xCBD5E1u32, 1.0),
+            hover: ui.Color.from_rgb(0xFFFFFFu32, 0.06),
+            scrim: ui.Color.from_rgb(0x000000u32, 0.52),
+            badge_warn: ui.Color.from_rgb(0xF59E0Bu32, 1.0),
+        }
+    } else {
+        Palette {
+            canvas: ui.Color.from_rgb(0xFAFBFDu32, 1.0),
+            chrome: ui.Color.from_rgb(0xF1F4F8u32, 1.0),
+            surface: ui.Color.from_rgb(0xFFFFFFu32, 1.0),
+            border: ui.Color.from_rgb(0xDDE3ECu32, 1.0),
+            active_line: ui.Color.from_rgb(0xEEF4FFu32, 1.0),
+            accent: ui.Color.from_rgb(0x2563EBu32, 1.0),
+            selection: ui.Color.from_rgb(0x2563EBu32, 0.18),
+            match_bg: ui.Color.from_rgb(0xF59E0Bu32, 0.24),
+            match_active: ui.Color.from_rgb(0xF59E0Bu32, 0.48),
+            text: ui.Color.from_rgb(0x181C24u32, 1.0),
+            muted: ui.Color.from_rgb(0x647084u32, 1.0),
+            gutter_text: ui.Color.from_rgb(0x8B95A5u32, 1.0),
+            gutter_active: ui.Color.from_rgb(0x334155u32, 1.0),
+            hover: ui.Color.from_rgb(0x0F172Au32, 0.05),
+            scrim: ui.Color.from_rgb(0x0F172Au32, 0.34),
+            badge_warn: ui.Color.from_rgb(0xD97706u32, 1.0),
+        }
+    }
+}
+
+fn kit_theme(dark: bool) -> ui.tokens.Theme {
+    if dark { .Dark } else { .Light }
+}
+
+fn editor_font(s: State) -> ui.Font {
+    let face = if s.mono { ui.FACE_MONO } else { ui.FACE_REGULAR }
+    ui.Font.sized(s.font_pt, face)
+}
+
+fn line_height_pt(s: State) -> f32 {
+    s.font_pt * 1.55
+}
+
+fn gutter_width_pt(s: State) -> f32 {
+    if s.show_line_numbers { 52.0 } else { 16.0 }
+}
+
+fn editor_id() -> ui.Id {
+    ui.key("root").child("editor_scroll").child("editor_surface")
+}
+
+// --- Modal and message types ------------------------------------------------
+
+@derive(Copy, std.Eq)
+enum DialogMode {
+    Closed,
+    Open,
+    SaveAs,
+}
+
+struct DirItem {
+    name: str,
+    is_dir: bool,
+}
+
+enum Msg {
+    Noop,
+    // Toolbar actions
+    NewDoc,
+    OpenDialog,
+    SaveDoc,
+    SaveAsDialog,
+    ToggleFind,
+    ToggleFont,
+    ZoomIn,
+    ZoomOut,
+    ToggleLineNumbers,
+    ToggleTheme,
+    // Find bar
+    FindChanged { query: str },
+    FindNext,
+    FindPrev,
+    CloseFind,
+    // File dialog
+    DialogNameChanged { text: str },
+    DialogNavigate { dir: str },
+    DialogUp,
+    DialogPickFile { name: str },
+    DialogSubmit,
+    DialogClose,
+    DialogQuickHome,
+    DialogQuickDocs,
+    DialogQuickDesktop,
+    // Editor input
+    EditorFocus { focused: bool },
+    EditorText { text: str },
+    EditorKey { key: ui.KeyIn, mods: ui.Mods },
+    EditorPointerDown { local_x: f32, local_y: f32, clicks: u32, extend: bool },
+    EditorPointerMove { local_x: f32, local_y: f32 },
+    EditorPointerUp,
+}
+
+struct State {
+    host: u64 = 0,
+    buf: NoteBuffer = NoteBuffer.empty(),
+    path: Option<str> = .None,
+    dark: bool = true,
+    mono: bool = true,
+    font_pt: f32 = 14.0,
+    show_line_numbers: bool = true,
+    editor_focused: bool = true,
+    dragging: bool = false,
+    // Status line
+    status: str = "Ready",
+    // Find bar
+    find_open: bool = false,
+    find_query: str = "",
+    find_index: u64 = 0,
+    // File dialog
+    dialog: DialogMode = .Closed,
+    dialog_dir: str = ".",
+    dialog_name: str = "",
+    dialog_entries: Vec<DirItem> = [],
+    dialog_error: str = "",
+    home_dir: str = ".",
+}
+
+// --- Path and file helpers --------------------------------------------------
+
+fn display_name(path: Option<str>) -> str {
+    if path is .Some(p) {
+        std.path.file_name(p) catch { NotFound { .. } => p.clone() }
+    } else {
+        "Untitled.txt"
+    }
+}
+
+fn window_title(s: State) -> str {
+    let name = display_name(s.path)
+    if s.buf.dirty {
+        "● $name — Notepad"
+    } else {
+        "$name — Notepad"
+    }
+}
+
+fn sync_window_title(s: State) needs { ui.WindowHost } {
+    if s.host == 0 {
+        return
+    }
+    let title = window_title(s)
+    let _ = ui.WindowHost.set_title(s.host, std.bytes.of_str(title))
+}
+
+fn sync_window_theme(s: State) needs { ui.WindowHost } {
+    if s.host == 0 {
+        return
+    }
+    let light: u64 = if s.dark { 0u64 } else { 1u64 }
+    let _ = ui.WindowHost.set_theme(s.host, light)
+}
+
+fn clipboard_write_str(host: u64, text: str) needs { ui.WindowHost } {
+    if host == 0 {
+        return
+    }
+    let _ = ui.WindowHost.clipboard_write(host, std.bytes.of_str(text))
+}
+
+fn clipboard_read_str(host: u64) -> Option<str> needs { ui.WindowHost } {
+    if host == 0 {
+        return .None
+    }
+    let cap: u64 = 65536
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let n = ui.WindowHost.clipboard_read(host, mut buf.items.slice_mut(0, cap))
+    if n == 0 {
+        return .None
+    }
+    if n > cap {
+        let big: Vec<u8> = Vec.filled(n, 0u8)
+        let n2 = ui.WindowHost.clipboard_read(host, mut big.items.slice_mut(0, n))
+        if n2 == 0 || n2 > n {
+            return .None
+        }
+        let slice = big.slice(0, n2)
+        return try {
+            .Some(std.text.from_utf8(slice)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    }
+    let slice = buf.slice(0, n)
+    try {
+        .Some(std.text.from_utf8(slice)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn is_absolute_path(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+fn sort_dir_items(mut items: Vec<DirItem>) {
+    // Simple insertion sort: folders first, then ASCII case-insensitive by name.
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && dir_item_less(items[j], items[j - 1]) {
+            let tmp = DirItem { name: items[j].name.clone(), is_dir: items[j].is_dir }
+            items[j] = DirItem { name: items[j - 1].name.clone(), is_dir: items[j - 1].is_dir }
+            items[j - 1] = move tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn dir_item_less(a: DirItem, b: DirItem) -> bool {
+    if a.is_dir != b.is_dir {
+        return a.is_dir
+    }
+    let al = std.text.ascii_lower_str(a.name)
+    let bl = std.text.ascii_lower_str(b.name)
+    al < bl
+}
+
+fn refresh_dialog_dir(mut s: State, dir: str) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.dialog_error = "Could not open folder: $dir"
+            return
+        },
+    }
+    let list: Vec<DirItem> = []
+    for e in entries {
+        if e.hidden {
+            continue
+        }
+        let is_dir = e.kind is .Dir
+        list.push(DirItem { name: e.name.clone(), is_dir })
+    }
+    sort_dir_items(mut list)
+    s.dialog_dir = dir.clone()
+    s.dialog_entries = move list
+    s.dialog_error = ""
+}
+
+fn save_to_path(mut s: State, target_path: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let ok = try {
+        std.sys.write_text(target_path, s.buf.text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        s.path = .Some(target_path.clone())
+        s.buf.dirty = false
+        let name = display_name(s.path)
+        s.status = "Saved $name"
+        sync_window_title(s)
+        true
+    } else {
+        s.status = "Failed to save $target_path"
+        s.dialog_error = "Could not save file: $target_path"
+        false
+    }
+}
+
+fn open_from_path(mut s: State, target_path: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let content = try {
+        std.sys.Fs.read_text(target_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.status = "Failed to open $target_path"
+            s.dialog_error = "Could not read file: $target_path"
+            return false
+        },
+        std.Malformed { .. } => {
+            s.status = "File is not valid UTF-8"
+            s.dialog_error = "File is not valid UTF-8"
+            return false
+        },
+    }
+    s.buf.load(content)
+    s.path = .Some(target_path.clone())
+    let name = display_name(s.path)
+    s.status = "Opened $name"
+    sync_window_title(s)
+    true
+}
+
+fn hit_byte_offset(s: State, local_x: f32, local_y: f32) -> u64 needs { ui.WindowHost } {
+    let spans = line_spans(s.buf.text)
+    if spans.is_empty() {
+        return 0
+    }
+    let lh = line_height_pt(s)
+    let raw_line = if local_y < 0.0 || lh <= 0.0 { 0i64 } else { (local_y / lh).to_i64() }
+    let max_line = (spans.len() - 1).to_i64()
+    let line_idx = if raw_line < 0i64 {
+        0u64
+    } else if raw_line > max_line {
+        max_line.to_u64()
+    } else {
+        raw_line.to_u64()
+    }
+    let sp = spans[line_idx]
+    let line_str = s.buf.text[sp.start..sp.end]
+    if local_x <= 0.0 || line_str.is_empty() {
+        return sp.start
+    }
+
+    // Collect UTF-8 char boundary offsets inside the line.
+    let offsets: Vec<u64> = [0u64]
+    let i: u64 = 0
+    let llen = line_str.len()
+    while i < llen {
+        i = next_char(line_str, i)
+        offsets.push(i)
+    }
+
+    if s.host != 0 {
+        let xs: Vec<f32> = Vec.filled(offsets.len(), 0.0)
+        let face = if s.mono { ui.FACE_MONO.to_u64() } else { ui.FACE_REGULAR.to_u64() }
+        let got = ui.WindowHost.field_offsets(
+            s.host,
+            std.bytes.of_str(line_str),
+            s.font_pt,
+            face,
+            offsets.view_of(),
+            mut xs.items.slice_mut(0, offsets.len()),
+        )
+        if got == offsets.len() && got > 0 {
+            let best: u64 = 0
+            let best_dist = std.f32.abs(local_x - xs[0])
+            for k in 1..got {
+                let d = std.f32.abs(local_x - xs[k])
+                if d < best_dist {
+                    best_dist = d
+                    best = k
+                }
+            }
+            return sp.start + offsets[best]
+        }
+    }
+
+    // Fallback approximation when running headless.
+    let approx_char_w = s.font_pt * 0.58
+    let col = if approx_char_w > 0.0 { (local_x / approx_char_w + 0.5).to_u64() } else { 0u64 }
+    let idx = if col >= offsets.len() { offsets.len() - 1 } else { col }
+    sp.start + offsets[idx]
+}
+
+fn jump_to_match(mut s: State, delta: i64) {
+    let hits = find_matches(s.buf.text, s.find_query)
+    if hits.is_empty() {
+        s.find_index = 0
+        s.status = "No matches"
+        return
+    }
+    let n = hits.len().to_i64()
+    let cur = (s.find_index % hits.len()).to_i64()
+    let next = ((cur + delta) % n + n) % n
+    s.find_index = next.to_u64()
+    let hit = hits[s.find_index]
+    s.buf.set_selection(hit.start, hit.end)
+    s.status = "Match ${s.find_index + 1} of ${hits.len()}"
+}
+
+// --- Event handling ---------------------------------------------------------
+
+fn handle_editor_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    // Primary modifier (`cmd` maps to Ctrl on Windows in pkg/ui).
+    if mods.cmd && !mods.opt {
+        match key {
+            .Char { ch } => {
+                let lower = if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+                if lower == 'a' {
+                    s.buf.select_all()
+                    return
+                }
+                if lower == 'c' {
+                    if s.buf.has_selection() {
+                        clipboard_write_str(s.host, s.buf.selected_text())
+                        s.status = "Copied"
+                    }
+                    return
+                }
+                if lower == 'x' {
+                    if s.buf.cut_selection() is .Some(cut) {
+                        clipboard_write_str(s.host, cut)
+                        s.status = "Cut"
+                        sync_window_title(s)
+                    }
+                    return
+                }
+                if lower == 'v' {
+                    if clipboard_read_str(s.host) is .Some(pasted) {
+                        s.buf.insert_text(pasted)
+                        s.status = "Pasted"
+                        sync_window_title(s)
+                    }
+                    return
+                }
+                if lower == 'z' {
+                    if mods.shift {
+                        if s.buf.redo() {
+                            s.status = "Redone"
+                            sync_window_title(s)
+                        }
+                    } else {
+                        if s.buf.undo() {
+                            s.status = "Undone"
+                            sync_window_title(s)
+                        }
+                    }
+                    return
+                }
+                if lower == 'y' {
+                    if s.buf.redo() {
+                        s.status = "Redone"
+                        sync_window_title(s)
+                    }
+                    return
+                }
+                if lower == 's' {
+                    cmds.send(if mods.shift { .SaveAsDialog } else { .SaveDoc })
+                    return
+                }
+                if lower == 'o' {
+                    cmds.send(.OpenDialog)
+                    return
+                }
+                if lower == 'n' {
+                    cmds.send(.NewDoc)
+                    return
+                }
+                if lower == 'f' {
+                    cmds.send(.ToggleFind)
+                    return
+                }
+                if lower == 'l' {
+                    cmds.send(.ToggleLineNumbers)
+                    return
+                }
+                if lower == '+' || lower == '=' {
+                    cmds.send(.ZoomIn)
+                    return
+                }
+                if lower == '-' {
+                    cmds.send(.ZoomOut)
+                    return
+                }
+            },
+            .Left => { s.buf.move_left(.Word, if mods.shift { .Extend } else { .Move }); return },
+            .Right => { s.buf.move_right(.Word, if mods.shift { .Extend } else { .Move }); return },
+            .Backspace => {
+                s.buf.backspace(true)
+                sync_window_title(s)
+                return
+            },
+            .Delete => {
+                s.buf.delete_forward(true)
+                sync_window_title(s)
+                return
+            },
+            .Home => { s.buf.move_home(.Doc, if mods.shift { .Extend } else { .Move }); return },
+            .End => { s.buf.move_end(.Doc, if mods.shift { .Extend } else { .Move }); return },
+            _ => return,
+        }
+        return
+    }
+
+    match key {
+        .Space => {
+            s.buf.insert_text(" ")
+            sync_window_title(s)
+        },
+        .Enter => {
+            s.buf.insert_text("\n")
+            sync_window_title(s)
+        },
+        .Tab => {
+            s.buf.insert_text("    ")
+            sync_window_title(s)
+        },
+        .Backspace => {
+            s.buf.backspace(false)
+            sync_window_title(s)
+        },
+        .Delete => {
+            s.buf.delete_forward(false)
+            sync_window_title(s)
+        },
+        .Left => s.buf.move_left(.Char, if mods.shift { .Extend } else { .Move }),
+        .Right => s.buf.move_right(.Char, if mods.shift { .Extend } else { .Move }),
+        .Up => s.buf.move_vertical(-1i64, mods.shift),
+        .Down => s.buf.move_vertical(1i64, mods.shift),
+        .PageUp => s.buf.move_vertical(-16i64, mods.shift),
+        .PageDown => s.buf.move_vertical(16i64, mods.shift),
+        .Home => s.buf.move_home(.Line, if mods.shift { .Extend } else { .Move }),
+        .End => s.buf.move_end(.Line, if mods.shift { .Extend } else { .Move }),
+        .Escape => {
+            if s.find_open {
+                cmds.send(.CloseFind)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, ui.WindowHost } {
+    match msg {
+        .Noop => {},
+        .NewDoc => {
+            s.buf.clear()
+            s.path = .None
+            s.find_index = 0
+            s.status = "New document"
+            sync_window_title(s)
+            cmds.focus(editor_id())
+        },
+        .OpenDialog => {
+            s.dialog = .Open
+            s.dialog_name = ""
+            s.dialog_error = ""
+            let start_dir = if s.path is .Some(p) {
+                std.path.parent(p) catch { NotFound { .. } => s.home_dir.clone() }
+            } else {
+                s.dialog_dir.clone()
+            }
+            refresh_dialog_dir(mut s, start_dir)
+            cmds.focus(ui.key("root").child("modal_scrim").child("modal_card").child("modal_name"))
+        },
+        .SaveDoc => {
+            if s.path is .Some(p) {
+                let target = p.clone()
+                let _ = save_to_path(mut s, target)
+            } else {
+                cmds.send(.SaveAsDialog)
+            }
+        },
+        .SaveAsDialog => {
+            s.dialog = .SaveAs
+            s.dialog_name = display_name(s.path)
+            s.dialog_error = ""
+            let start_dir = if s.path is .Some(p) {
+                std.path.parent(p) catch { NotFound { .. } => s.home_dir.clone() }
+            } else {
+                s.dialog_dir.clone()
+            }
+            refresh_dialog_dir(mut s, start_dir)
+            cmds.focus(ui.key("root").child("modal_scrim").child("modal_card").child("modal_name"))
+        },
+        .ToggleFind => {
+            s.find_open = !s.find_open
+            if s.find_open {
+                cmds.focus(ui.key("root").child("find_bar").child("find_input"))
+            } else {
+                cmds.focus(editor_id())
+            }
+        },
+        .CloseFind => {
+            s.find_open = false
+            cmds.focus(editor_id())
+        },
+        .FindChanged { query } => {
+            s.find_query = move query
+            s.find_index = 0
+            if !s.find_query.is_empty() {
+                let hits = find_matches(s.buf.text, s.find_query)
+                if hits.is_empty() {
+                    s.status = "No matches"
+                } else {
+                    s.buf.set_selection(hits[0].start, hits[0].end)
+                    s.status = "Match 1 of ${hits.len()}"
+                }
+            } else {
+                s.status = "Ready"
+            }
+        },
+        .FindNext => jump_to_match(mut s, 1i64),
+        .FindPrev => jump_to_match(mut s, -1i64),
+        .ToggleFont => {
+            s.mono = !s.mono
+            s.status = if s.mono { "Font: Monospace" } else { "Font: Sans-serif" }
+        },
+        .ZoomIn => {
+            if s.font_pt < 28.0 {
+                s.font_pt += 1.0
+            }
+        },
+        .ZoomOut => {
+            if s.font_pt > 10.0 {
+                s.font_pt -= 1.0
+            }
+        },
+        .ToggleLineNumbers => {
+            s.show_line_numbers = !s.show_line_numbers
+        },
+        .ToggleTheme => {
+            s.dark = !s.dark
+            sync_window_theme(s)
+        },
+        .DialogNameChanged { text } => {
+            s.dialog_name = move text
+            s.dialog_error = ""
+        },
+        .DialogNavigate { dir } => {
+            let next = std.path.join(s.dialog_dir, dir)
+            refresh_dialog_dir(mut s, next)
+        },
+        .DialogUp => {
+            let parent = std.path.parent(s.dialog_dir) catch { NotFound { .. } => s.dialog_dir.clone() }
+            refresh_dialog_dir(mut s, parent)
+        },
+        .DialogQuickHome => refresh_dialog_dir(mut s, s.home_dir.clone()),
+        .DialogQuickDocs => refresh_dialog_dir(mut s, std.path.join(s.home_dir, "Documents")),
+        .DialogQuickDesktop => refresh_dialog_dir(mut s, std.path.join(s.home_dir, "Desktop")),
+        .DialogPickFile { name } => {
+            s.dialog_name = name.clone()
+            if s.dialog is .Open {
+                let target = std.path.join(s.dialog_dir, name)
+                if open_from_path(mut s, target) {
+                    s.dialog = .Closed
+                    cmds.focus(editor_id())
+                }
+            }
+        },
+        .DialogSubmit => {
+            let raw = s.dialog_name.trim()
+            if raw.is_empty() {
+                s.dialog_error = "Enter a file name"
+            } else {
+                let target = if is_absolute_path(raw) {
+                    raw.clone()
+                } else {
+                    std.path.join(s.dialog_dir, raw)
+                }
+                let ok = match s.dialog {
+                    .Open => open_from_path(mut s, target),
+                    .SaveAs => save_to_path(mut s, target),
+                    .Closed => true,
+                }
+                if ok {
+                    s.dialog = .Closed
+                    cmds.focus(editor_id())
+                }
+            }
+        },
+        .DialogClose => {
+            s.dialog = .Closed
+            s.dialog_error = ""
+            cmds.focus(editor_id())
+        },
+        .EditorFocus { focused } => {
+            s.editor_focused = focused
+        },
+        .EditorText { text } => {
+            if !text.is_empty() {
+                s.buf.insert_text(text)
+                sync_window_title(s)
+            }
+        },
+        .EditorKey { key, mods } => handle_editor_key(mut s, key, mods, mut cmds),
+        .EditorPointerDown { local_x, local_y, clicks, extend } => {
+            let pos = hit_byte_offset(s, local_x, local_y)
+            s.editor_focused = true
+            s.dragging = true
+            if clicks >= 2 {
+                s.buf.select_word_at(pos)
+            } else {
+                s.buf.set_cursor(pos, extend)
+            }
+            cmds.focus(editor_id())
+        },
+        .EditorPointerMove { local_x, local_y } => {
+            if s.dragging {
+                let pos = hit_byte_offset(s, local_x, local_y)
+                s.buf.set_cursor(pos, true)
+            }
+        },
+        .EditorPointerUp => {
+            s.dragging = false
+        },
+    }
+    move cmds
+}
+
+// --- Rendering --------------------------------------------------------------
+
+fn draw_toolbar(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let kt = kit_theme(s.dark)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.chrome),
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+        color: .Some(pal.text),
+    })
+    let chip_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(pal.muted),
+    })
+    let save_kind: ui.kit.ButtonKind = if s.buf.dirty { .Primary } else { .Secondary }
+    let find_kind: ui.kit.ButtonKind = if s.find_open { .Secondary } else { .Ghost }
+    let lines_kind: ui.kit.ButtonKind = if s.show_line_numbers { .Secondary } else { .Ghost }
+
+    v.row("toolbar", ui.Box { align: .Center, gap: 6.0, style: bar_st }) { mut v =>
+        ui.kit.button(mut v, "new", "New", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .NewDoc)
+        ui.kit.button(mut v, "open", "Open", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .OpenDialog)
+        ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: save_kind, size: .Sm }, kt, .SaveDoc)
+        ui.kit.button(mut v, "save_as", "Save As", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .SaveAsDialog)
+
+        v.space()
+        v.row("doc_title", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("name", display_name(s.path), title_st)
+            if s.buf.dirty {
+                ui.kit.badge(mut v, "unsaved", "Unsaved", .Warn, kt)
+            }
+        }
+        v.space()
+
+        ui.kit.button(mut v, "find", "Find", ui.kit.ButtonStyle { kind: find_kind, size: .Sm }, kt, .ToggleFind)
+        ui.kit.button(mut v, "font", if s.mono { "Mono" } else { "Sans" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .ToggleFont)
+        ui.kit.button(mut v, "zoom_out", "A-", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .ZoomOut)
+        v.text("zoom_val", "${s.font_pt.to_u64()}pt", chip_st)
+        ui.kit.button(mut v, "zoom_in", "A+", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .ZoomIn)
+        ui.kit.button(mut v, "lines", "#", ui.kit.ButtonStyle { kind: lines_kind, size: .Sm }, kt, .ToggleLineNumbers)
+        ui.kit.button(mut v, "theme", if s.dark { "Light" } else { "Dark" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .ToggleTheme)
+    }
+    ui.kit.divider_h(mut v, "div_top", kt)
+}
+
+fn draw_find_bar(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let kt = kit_theme(s.dark)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.chrome),
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0,
+        border: .Some(pal.border),
+        radius: 6.0,
+        color: .Some(pal.text),
+        pad: ui.Insets.xy(10.0, 4.0),
+    })
+    let muted_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(pal.muted),
+    })
+    let hits = find_matches(s.buf.text, s.find_query)
+    let count_text = if s.find_query.is_empty() {
+        ""
+    } else if hits.is_empty() {
+        "No matches"
+    } else {
+        let idx = (s.find_index % hits.len()) + 1
+        "${idx} of ${hits.len()}"
+    }
+
+    v.row("find_bar", ui.Box { align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        v.text("find_lbl", "Find", muted_st)
+        v.field(
+            "find_input",
+            "Find in document...",
+            s.find_query,
+            ui.FieldSpec { w: .Fixed(260.0), h: .Fixed(28.0), style: input_st },
+            |move next| Msg.FindChanged { query: move next },
+        )
+        v.text("find_count", count_text, muted_st)
+        ui.kit.button(mut v, "find_prev", "Prev", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .FindPrev)
+        ui.kit.button(mut v, "find_next", "Next", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .FindNext)
+        v.space()
+        ui.kit.button(mut v, "find_close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .CloseFind)
+    }
+    ui.kit.divider_h(mut v, "div_find", kt)
+}
+
+fn draw_editor(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let ef = editor_font(s)
+    let lh = line_height_pt(s)
+    let gw = gutter_width_pt(s)
+    let pad_top = 12.0
+    let pad_right = 20.0
+
+    let scroll_st = v.style(ui.Style { bg: .Some(pal.canvas) })
+    let text_st = v.style(ui.Style { font: ef, color: .Some(pal.text) })
+    let placeholder_st = v.style(ui.Style { font: ef, color: .Some(pal.muted) })
+    let gutter_st = v.style(ui.Style {
+        font: ui.Font.aligned(s.font_pt * 0.85, ui.FACE_MONO, .Right),
+        color: .Some(pal.gutter_text),
+    })
+    let gutter_active_st = v.style(ui.Style {
+        font: ui.Font.aligned(s.font_pt * 0.85, ui.FACE_MONO, .Right),
+        color: .Some(pal.gutter_active),
+    })
+    let active_row_st = v.style(ui.Style { bg: .Some(pal.active_line) })
+    let sel_st = v.style(ui.Style { bg: .Some(pal.selection), radius: 2.0 })
+    let match_st = v.style(ui.Style { bg: .Some(pal.match_bg), radius: 2.0 })
+    let match_active_st = v.style(ui.Style { bg: .Some(pal.match_active), radius: 2.0 })
+    let caret_st = v.style(ui.Style { bg: .Some(pal.accent) })
+    let gutter_sep_st = v.style(ui.Style { bg: .Some(pal.border) })
+
+    let spans = line_spans(s.buf.text)
+    let sel = s.buf.selection()
+    let (caret_line, _) = line_col_zero_based(s.buf.text, s.buf.caret)
+    let hits = if s.find_open && !s.find_query.is_empty() {
+        find_matches(s.buf.text, s.find_query)
+    } else {
+        []
+    }
+    let active_hit_idx = if hits.is_empty() { 0u64 } else { s.find_index % hits.len() }
+
+    v.scroll("editor_scroll", ui.Box { h: .Fill, style: scroll_st }) { mut v =>
+        let surface_st = v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: pad_top, right: pad_right, bottom: 120.0, specified: true },
+        })
+        v.col("editor_surface", ui.Box { h: .Hug, min_h: 520.0, style: surface_st }) { mut v =>
+            v.on_input { move ev =>
+                let lx = ev.x - ev.rect.x - gw
+                let ly = ev.y - ev.rect.y - pad_top
+                match ev.kind {
+                    .Down { button, clicks } => {
+                        if button is .Left {
+                            .Send(.EditorPointerDown { local_x: lx, local_y: ly, clicks, extend: ev.mods.shift })
+                        } else {
+                            .Pass
+                        }
+                    },
+                    .Move => .Send(.EditorPointerMove { local_x: lx, local_y: ly }),
+                    .Up { .. } => .Send(.EditorPointerUp),
+                    .Cancel => .Send(.EditorPointerUp),
+                    .Focus => .Send(.EditorFocus { focused: true }),
+                    .Blur => .Send(.EditorFocus { focused: false }),
+                    .Text { text } => .Send(.EditorText { text: move text }),
+                    .Key { key, .. } => .Send(.EditorKey { key, mods: ev.mods }),
+                    _ => .Pass,
+                }
+            }
+
+            for i in 0..spans.len() {
+                let sp = spans[i]
+                let is_active = i == caret_line
+                let row_bg = if is_active { active_row_st } else { ui.StyleId.none() }
+                let line_text = s.buf.text[sp.start..sp.end]
+
+                v.row_ix(i, ui.Box { h: .Fixed(lh), align: .Center, style: row_bg }) { mut v =>
+                    if s.show_line_numbers {
+                        v.row("gutter", ui.Box { w: .Fixed(gw - 8.0), h: .Fixed(lh), align: .Center, justify: .End }) { mut v =>
+                            v.text("ln", "${i + 1}", if is_active { gutter_active_st } else { gutter_st })
+                        }
+                        v.spacer("gpad", .Fixed(7.0), .Fixed(1.0))
+                        v.rect("gsep", ui.Box { w: .Fixed(1.0), h: .Fixed(lh), style: gutter_sep_st })
+                    } else {
+                        v.spacer("gpad_min", .Fixed(gw), .Fixed(1.0))
+                    }
+
+                    v.stack("line_stack", ui.Box { h: .Fixed(lh) }) { mut v =>
+                        // Find match highlights on this line.
+                        for h_idx in 0..hits.len() {
+                            let hit = hits[h_idx]
+                            if hit.end <= sp.start || hit.start >= sp.end {
+                                continue
+                            }
+                            let lo = if hit.start > sp.start { hit.start - sp.start } else { 0u64 }
+                            let hi = if hit.end < sp.end { hit.end - sp.start } else { sp.end - sp.start }
+                            let x0 = if lo > 0 { v.measure_text(line_text[0..lo], ef) } else { 0.0 }
+                            let x1 = v.measure_text(line_text[0..hi], ef)
+                            let w = if x1 > x0 { x1 - x0 } else { 4.0 }
+                            let hs = if h_idx == active_hit_idx { match_active_st } else { match_st }
+                            v.row_ix(h_idx, ui.Box { h: .Fixed(lh), align: .Center }) { mut v =>
+                                if x0 > 0.0 {
+                                    v.spacer("msp", .Fixed(x0), .Fixed(1.0))
+                                }
+                                v.rect("mhl", ui.Box { w: .Fixed(w), h: .Fixed(s.font_pt * 1.25), style: hs })
+                            }
+                        }
+
+                        // Selection highlight on this line.
+                        if sel.start != sel.end && sel.end >= sp.start && sel.start <= sp.end {
+                            let lo = if sel.start > sp.start { sel.start - sp.start } else { 0u64 }
+                            let hi = if sel.end < sp.end { sel.end - sp.start } else { sp.end - sp.start }
+                            let x0 = if lo > 0 { v.measure_text(line_text[0..lo], ef) } else { 0.0 }
+                            let x1 = if hi > 0 { v.measure_text(line_text[0..hi], ef) } else { 0.0 }
+                            let extra_nl = if sel.end > sp.end { 7.0 } else { 0.0 }
+                            let w = (if x1 > x0 { x1 - x0 } else { 0.0 }) + extra_nl
+                            if w > 0.0 {
+                                v.row("sel_row", ui.Box { h: .Fixed(lh), align: .Center }) { mut v =>
+                                    if x0 > 0.0 {
+                                        v.spacer("ssp", .Fixed(x0), .Fixed(1.0))
+                                    }
+                                    v.rect("shl", ui.Box { w: .Fixed(w), h: .Fixed(lh), style: sel_st })
+                                }
+                            }
+                        }
+
+                        // Line text or empty-document placeholder.
+                        v.row("txt_row", ui.Box { h: .Fixed(lh), align: .Center }) { mut v =>
+                            if s.buf.text.is_empty() && i == 0 {
+                                v.text("placeholder", "Start typing, or press Ctrl+O to open a file...", placeholder_st)
+                            } else {
+                                v.text("t", line_text, text_st)
+                            }
+                        }
+
+                        // Caret bar.
+                        if s.editor_focused && is_active && s.dialog is .Closed {
+                            let rel = if s.buf.caret > sp.start {
+                                if s.buf.caret <= sp.end { s.buf.caret - sp.start } else { sp.end - sp.start }
+                            } else {
+                                0u64
+                            }
+                            let cx = if rel > 0 { v.measure_text(line_text[0..rel], ef) } else { 0.0 }
+                            v.row("caret_row", ui.Box { h: .Fixed(lh), align: .Center }) { mut v =>
+                                if cx > 0.0 {
+                                    v.spacer("csp", .Fixed(cx), .Fixed(1.0))
+                                }
+                                v.rect("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(s.font_pt * 1.25), style: caret_st })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_status_bar(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    let kt = kit_theme(s.dark)
+    ui.kit.divider_h(mut v, "div_bot", kt)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.chrome),
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    let text_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR),
+        color: .Some(pal.muted),
+    })
+    let metrics_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        color: .Some(pal.muted),
+    })
+    let (line, col) = line_col_of(s.buf.text, s.buf.caret)
+    let words = s.buf.word_count()
+    let chars = s.buf.char_count()
+    let word_lbl = if words == 1 { "word" } else { "words" }
+
+    v.row("status_bar", ui.Box { align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+        v.text("status_msg", s.status, text_st)
+        v.space()
+        v.text("status_pos", "Ln $line, Col $col  ·  $words $word_lbl  ·  $chars chars  ·  UTF-8", metrics_st)
+    }
+}
+
+fn draw_file_modal(s: State, mut v: ui.View<Msg>, pal: Palette) {
+    if s.dialog is .Closed {
+        return
+    }
+    let kt = kit_theme(s.dark)
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(pal.scrim),
+        overlay: true,
+        blocks_input: true,
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.chrome),
+        border_w: 1.0,
+        border: .Some(pal.border),
+        radius: 12.0,
+        corners: .Squircle,
+        pad: ui.Insets.all(20.0),
+        shadow_blur: 24.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.35,
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD),
+        color: .Some(pal.text),
+    })
+    let path_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+        color: .Some(pal.muted),
+    })
+    let list_box_st = v.style(ui.Style {
+        bg: .Some(pal.canvas),
+        border_w: 1.0,
+        border: .Some(pal.border),
+        radius: 8.0,
+        clip_children: true,
+    })
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0),
+        hover_bg: .Some(pal.hover),
+    })
+    let dir_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD),
+        color: .Some(pal.accent),
+    })
+    let file_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+        color: .Some(pal.text),
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0,
+        border: .Some(pal.border),
+        radius: 6.0,
+        color: .Some(pal.text),
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let err_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(pal.badge_warn),
+    })
+
+    let heading = match s.dialog {
+        .Open => "Open File",
+        .SaveAs => "Save File As",
+        .Closed => "",
+    }
+    let confirm_label = match s.dialog {
+        .Open => "Open",
+        .SaveAs => "Save",
+        .Closed => "OK",
+    }
+
+    v.col("modal_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+        v.col("modal_card", ui.Box { w: .Fixed(580.0), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
+            v.row("modal_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text("modal_title", heading, title_st)
+                v.space()
+                ui.kit.button(mut v, "q_home", "Home", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .DialogQuickHome)
+                ui.kit.button(mut v, "q_docs", "Documents", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .DialogQuickDocs)
+                ui.kit.button(mut v, "q_desk", "Desktop", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, kt, .DialogQuickDesktop)
+                ui.kit.button(mut v, "q_up", "Up", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, kt, .DialogUp)
+            }
+
+            v.text("modal_dir", s.dialog_dir, path_st)
+
+            v.scroll("modal_list", ui.Box { h: .Fixed(260.0), style: list_box_st }) { mut v =>
+                if s.dialog_entries.is_empty() {
+                    v.row("empty_dir", ui.Box { pad: ui.Insets.all(14.0) }) { mut v =>
+                        v.text("empty_txt", "(Empty folder)", path_st)
+                    }
+                } else {
+                    for i in 0..s.dialog_entries.len() {
+                        let item = s.dialog_entries[i]
+                        let label = if item.is_dir { "${item.name}/" } else { item.name.clone() }
+                        let msg = if item.is_dir {
+                            Msg.DialogNavigate { dir: item.name.clone() }
+                        } else {
+                            Msg.DialogPickFile { name: item.name.clone() }
+                        }
+                        v.row_ix(i, ui.Box { align: .Center, style: row_st }) { mut v =>
+                            v.on_click(move msg)
+                            v.text("entry", label, if item.is_dir { dir_txt_st } else { file_txt_st })
+                        }
+                    }
+                }
+            }
+
+            v.field(
+                "modal_name",
+                "File name or full path...",
+                s.dialog_name,
+                ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: input_st },
+                |move text| Msg.DialogNameChanged { text: move text },
+            )
+
+            if !s.dialog_error.is_empty() {
+                v.text("modal_err", s.dialog_error, err_st)
+            }
+
+            v.row("modal_actions", ui.Box { align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "modal_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, kt, .DialogClose)
+                ui.kit.button(mut v, "modal_confirm", confirm_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md }, kt, .DialogSubmit)
+            }
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let pal = palette(s.dark)
+    let root_st = v.style(ui.Style { bg: .Some(pal.canvas) })
+
+    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        draw_toolbar(s, mut v, pal)
+        if s.find_open {
+            draw_find_bar(s, mut v, pal)
+        }
+        draw_editor(s, mut v, pal)
+        draw_status_bar(s, mut v, pal)
+        draw_file_modal(s, mut v, pal)
+
+        // Window-level shortcuts (`cmd` maps to Ctrl on Windows).
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewDoc)
+        v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .OpenDialog)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .SaveDoc)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .SaveAsDialog)
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .ToggleFind)
+        v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true }, .ToggleLineNumbers)
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, if !(s.dialog is .Closed) { .DialogClose } else { .CloseFind })
+        v.key(ui.KeyIn.Enter, ui.Mods {}, if !(s.dialog is .Closed) { .DialogSubmit } else if s.find_open { .FindNext } else { .Noop })
+    }
+}
+
+// --- Entry point ------------------------------------------------------------
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("USERPROFILE") ?? "."
+    let docs = std.path.join(home, "Documents")
+    let initial_dir = if (std.sys.Fs.exists(docs) catch { std.sys.IoError { .. } => false }) {
+        docs
+    } else {
+        home.clone()
+    }
+    let state = State {
+        home_dir: move home,
+        dialog_dir: move initial_dir,
+    }
+
+    let args = std.os.args()
+    if args.len() > 0 {
+        let p = args[0]
+        let loaded = try {
+            let text = std.sys.Fs.read_text(p)?
+            state.buf = NoteBuffer.from_text(text)
+            state.path = .Some(p.clone())
+            let name = display_name(state.path)
+            state.status = "Opened $name"
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        if !loaded {
+            state.status = "Could not open $p"
+        }
+    }
+
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(
+            960.0,
+            660.0,
+            window_title(state),
+            .Dark,
+            ui.SurfaceMode.Standard { min_w_pt: 560.0, min_h_pt: 380.0 },
+        )
+        if !sh.is_open() {
+            return 2u8
+        }
+        defer sh.close()
+        state.host = sh.host_handle()
+        let scene = ui.Scene.open<Msg>(1024, 960.0, 660.0)
+        sh.run_with(mut scene, mut state, 16u64, draw, on)
+    }
+    0u8
+}
+
+// --- Headless UI tests ------------------------------------------------------
+
+test "renders notepad frame headlessly in dark and light modes" {
+    let s = State {
+        buf: NoteBuffer.from_text("Hello Blood\nLine two"),
+        dark: true,
+        find_open: true,
+        find_query: "blood",
+    }
+    let scene = ui.Scene.open<Msg>(512, 960.0, 660.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    s.dark = false
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    s.dialog = .Open
+    s.dialog_entries = [
+        DirItem { name: "notes", is_dir: true },
+        DirItem { name: "todo.txt", is_dir: false },
+    ]
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.buf.word_count() == 4
+}
